@@ -18,10 +18,14 @@
  */
 package org.apache.fineract.organisation.monetary.service;
 
+import org.apache.fineract.organisation.monetary.data.CurrencyCreateRequest;
+import org.apache.fineract.organisation.monetary.data.CurrencyCreateResponse;
 import org.apache.fineract.organisation.monetary.data.CurrencyUpdateRequest;
 import org.apache.fineract.organisation.monetary.data.CurrencyUpdateResponse;
 
 public interface CurrencyWritePlatformService {
 
     CurrencyUpdateResponse updateAllowedCurrencies(CurrencyUpdateRequest request);
+
+    CurrencyCreateResponse createCurrency(CurrencyCreateRequest request);
 }
