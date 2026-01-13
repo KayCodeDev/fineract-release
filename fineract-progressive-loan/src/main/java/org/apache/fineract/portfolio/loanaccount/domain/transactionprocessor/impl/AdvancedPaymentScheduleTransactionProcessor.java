@@ -2029,28 +2029,20 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
         final LoanRepaymentScheduleInstallment currentInstallment = loan.getRelatedRepaymentScheduleInstallment(transactionDate);
 
         if (!installments.isEmpty() && transactionDate.isBefore(loan.getMaturityDate()) && currentInstallment != null) {
-            if (currentInstallment.isNotFullyPaidOff()) {
-                if (transactionCtx instanceof ProgressiveTransactionCtx progressiveTransactionCtx
-                        && loan.isInterestBearingAndInterestRecalculationEnabled()) {
-                    final BigDecimal interestOutstanding = currentInstallment.getInterestOutstanding(loan.getCurrency()).getAmount();
-                    final BigDecimal newInterest = emiCalculator.getPeriodInterestTillDate(progressiveTransactionCtx.getModel(),
-                            currentInstallment.getFromDate(), currentInstallment.getDueDate(), transactionDate, true).getAmount();
-                    if (interestOutstanding.compareTo(BigDecimal.ZERO) > 0 || newInterest.compareTo(BigDecimal.ZERO) > 0) {
-                        currentInstallment.updateInterestCharged(newInterest);
-                    }
-                } else {
-                    final BigDecimal totalInterest = currentInstallment.getInterestOutstanding(transactionCtx.getCurrency()).getAmount();
-                    if (totalInterest.compareTo(BigDecimal.ZERO) > 0) {
-                        final long totalDaysInPeriod = ChronoUnit.DAYS.between(currentInstallment.getFromDate(),
-                                currentInstallment.getDueDate());
-                        final long daysTillChargeOff = ChronoUnit.DAYS.between(currentInstallment.getFromDate(), transactionDate);
+            // For interest recalculation loans, interest sync happens in
+            // updateRepaymentPeriodsAfterAccelerateMaturityDate
+            if (currentInstallment.isNotFullyPaidOff() && !loan.isInterestRecalculationEnabled()) {
+                final BigDecimal totalInterest = currentInstallment.getInterestOutstanding(transactionCtx.getCurrency()).getAmount();
+                if (totalInterest.compareTo(BigDecimal.ZERO) > 0) {
+                    final long totalDaysInPeriod = ChronoUnit.DAYS.between(currentInstallment.getFromDate(),
+                            currentInstallment.getDueDate());
+                    final long daysTillChargeOff = ChronoUnit.DAYS.between(currentInstallment.getFromDate(), transactionDate);
 
-                        final MathContext mc = MoneyHelper.getMathContext();
-                        final Money interestTillChargeOff = Money.of(transactionCtx.getCurrency(), totalInterest
-                                .divide(BigDecimal.valueOf(totalDaysInPeriod), mc).multiply(BigDecimal.valueOf(daysTillChargeOff), mc), mc);
+                    final MathContext mc = MoneyHelper.getMathContext();
+                    final Money interestTillChargeOff = Money.of(transactionCtx.getCurrency(), totalInterest
+                            .divide(BigDecimal.valueOf(totalDaysInPeriod), mc).multiply(BigDecimal.valueOf(daysTillChargeOff), mc), mc);
 
-                        currentInstallment.updateInterestCharged(interestTillChargeOff.getAmount());
-                    }
+                    currentInstallment.updateInterestCharged(interestTillChargeOff.getAmount());
                 }
             }
 
@@ -3395,6 +3387,13 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
         lastPeriod.setEmi(lastPeriod.getDuePrincipal().add(totalPrincipal).add(newInterest));
 
         emiCalculator.calculateRateFactorForRepaymentPeriod(lastPeriod, transactionCtx.getModel());
+
+        // Sync installment with model - model has correct values after accelerate maturity calculation
+        transactionCtx.getInstallments().stream().filter(installment -> installment.getFromDate().equals(lastPeriod.getFromDate()))
+                .findFirst().ifPresent(lastInstallment -> {
+                    lastInstallment.updatePrincipal(lastPeriod.getDuePrincipal().getAmount());
+                    lastInstallment.updateInterestCharged(lastPeriod.getDueInterest().getAmount());
+                });
         transactionCtx.getModel().disableEMIRecalculation();
 
         for (LoanTransaction processTransaction : transactionsToBeReprocessed) {
