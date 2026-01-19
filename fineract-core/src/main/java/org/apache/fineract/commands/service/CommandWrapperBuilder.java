@@ -41,6 +41,7 @@ public class CommandWrapperBuilder {
     private Long clientId;
     private Long loanId;
     private Long savingsId;
+    private Long centerId;
     private String actionName;
     private String entityName;
     private Long entityId;
@@ -201,6 +202,11 @@ public class CommandWrapperBuilder {
     public CommandWrapperBuilder withClientId(final Long withClientId) {
         this.clientId = withClientId;
         return this;
+    }
+
+    public CommandWrapperBuilder withCenterId(final Long centerId) {
+    	this.centerId = centerId;
+    	return this;
     }
 
     public CommandWrapperBuilder withGroupId(final Long withGroupId) {
