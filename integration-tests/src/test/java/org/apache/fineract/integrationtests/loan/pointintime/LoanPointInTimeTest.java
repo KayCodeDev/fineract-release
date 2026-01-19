@@ -19,10 +19,13 @@
 package org.apache.fineract.integrationtests.loan.pointintime;
 
 import static org.apache.fineract.integrationtests.BaseLoanIntegrationTest.TransactionProcessingStrategyCode.ADVANCED_PAYMENT_ALLOCATION_STRATEGY;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.fineract.client.models.GetLoansLoanIdResponse;
 import org.apache.fineract.client.models.LoanPointInTimeData;
 import org.apache.fineract.client.models.LoanProductChargeData;
 import org.apache.fineract.client.models.PostLoanProductsRequest;
@@ -33,6 +36,7 @@ import org.apache.fineract.client.models.PostLoansRequestChargeData;
 import org.apache.fineract.client.models.PostLoansResponse;
 import org.apache.fineract.integrationtests.BaseLoanIntegrationTest;
 import org.apache.fineract.integrationtests.common.ClientHelper;
+import org.apache.fineract.integrationtests.common.charges.ChargesHelper;
 import org.junit.jupiter.api.Test;
 
 public class LoanPointInTimeTest extends BaseLoanIntegrationTest {
@@ -857,5 +861,118 @@ public class LoanPointInTimeTest extends BaseLoanIntegrationTest {
             assertThat(pointInTimeData.getArrears().getPenaltyOverdue()).isZero();
             assertThat(pointInTimeData.getArrears().getTotalOverdue()).isZero();
         });
+    }
+
+    @Test
+    public void test_LoanPointInTimeData_InstallmentFeeAllocation() {
+        AtomicReference<Long> aLoanId = new AtomicReference<>();
+        double installmentFeeAmount = 100.0;
+
+        runAt("01 October 2025", () -> {
+            Long clientId = clientHelper.createClient(ClientHelper.defaultClientCreationRequest()).getClientId();
+
+            int numberOfRepayments = 6;
+            int repaymentEvery = 1;
+
+            Long installmentFeeChargeId = createInstallmentFeeCharge(installmentFeeAmount);
+
+            PostLoanProductsRequest product = createOnePeriod30DaysLongNoInterestPeriodicAccrualProduct()
+                    .numberOfRepayments(numberOfRepayments).repaymentEvery(repaymentEvery).installmentAmountInMultiplesOf(null)
+                    .repaymentFrequencyType(RepaymentFrequencyType.MONTHS.longValue()).interestType(InterestType.DECLINING_BALANCE)
+                    .interestCalculationPeriodType(InterestCalculationPeriodType.DAILY)
+                    .interestRecalculationCompoundingMethod(InterestRecalculationCompoundingMethod.NONE)
+                    .isInterestRecalculationEnabled(true).recalculationRestFrequencyInterval(1)
+                    .recalculationRestFrequencyType(RecalculationRestFrequencyType.DAILY)
+                    .rescheduleStrategyMethod(RescheduleStrategyMethod.REDUCE_EMI_AMOUNT).allowPartialPeriodInterestCalculation(false)
+                    .disallowExpectedDisbursements(false).allowApprovedDisbursedAmountsOverApplied(false).overAppliedNumber(null)
+                    .overAppliedCalculationType(null).multiDisburseLoan(null)
+                    .charges(List.of(new LoanProductChargeData().id(installmentFeeChargeId)));
+
+            PostLoanProductsResponse loanProductResponse = loanProductHelper.createLoanProduct(product);
+            Long loanProductId = loanProductResponse.getResourceId();
+
+            double amount = 6000.0;
+
+            PostLoansRequest applicationRequest = applyLoanRequest(clientId, loanProductId, "01 October 2025", amount, numberOfRepayments)
+                    .repaymentEvery(repaymentEvery).loanTermFrequency(numberOfRepayments)
+                    .repaymentFrequencyType(RepaymentFrequencyType.MONTHS).loanTermFrequencyType(RepaymentFrequencyType.MONTHS)
+                    .interestType(InterestType.DECLINING_BALANCE).interestCalculationPeriodType(InterestCalculationPeriodType.DAILY)
+                    .charges(List.of(new PostLoansRequestChargeData().chargeId(installmentFeeChargeId)
+                            .amount(BigDecimal.valueOf(installmentFeeAmount))));
+
+            PostLoansResponse postLoansResponse = loanTransactionHelper.applyLoan(applicationRequest);
+
+            PostLoansLoanIdResponse approvedLoanResult = loanTransactionHelper.approveLoan(postLoansResponse.getResourceId(),
+                    approveLoanRequest(amount, "01 October 2025"));
+
+            aLoanId.getAndSet(approvedLoanResult.getLoanId());
+            Long loanId = aLoanId.get();
+
+            disburseLoan(loanId, BigDecimal.valueOf(amount), "01 October 2025");
+
+            verifyTransactions(loanId, transaction(6000.0, "Disbursement", "01 October 2025"));
+        });
+
+        runAt("01 November 2025", () -> {
+            Long loanId = aLoanId.get();
+
+            addRepaymentForLoan(loanId, 1100.0, "01 November 2025");
+
+            verifyTransactions(loanId, transaction(6000.0, "Disbursement", "01 October 2025"),
+                    transaction(1100.0, "Repayment", "01 November 2025"));
+        });
+
+        runAt("01 December 2025", () -> {
+            Long loanId = aLoanId.get();
+
+            addRepaymentForLoan(loanId, 1100.0, "01 December 2025");
+
+            verifyTransactions(loanId, transaction(6000.0, "Disbursement", "01 October 2025"),
+                    transaction(1100.0, "Repayment", "01 November 2025"), transaction(1100.0, "Repayment", "01 December 2025"));
+        });
+
+        runAt("01 January 2026", () -> {
+            Long loanId = aLoanId.get();
+
+            addRepaymentForLoan(loanId, 1100.0, "01 January 2026");
+
+            verifyTransactions(loanId, transaction(6000.0, "Disbursement", "01 October 2025"),
+                    transaction(1100.0, "Repayment", "01 November 2025"), transaction(1100.0, "Repayment", "01 December 2025"),
+                    transaction(1100.0, "Repayment", "01 January 2026"));
+
+            GetLoansLoanIdResponse loanDetails = loanTransactionHelper.getLoanDetails(loanId);
+            BigDecimal regularApiFeeChargesPaid = loanDetails.getSummary().getFeeChargesPaid();
+            BigDecimal regularApiFeeChargesCharged = loanDetails.getSummary().getFeeChargesCharged();
+
+            assertThat(regularApiFeeChargesCharged).isEqualByComparingTo(BigDecimal.valueOf(600.0));
+            assertThat(regularApiFeeChargesPaid).isEqualByComparingTo(BigDecimal.valueOf(300.0));
+        });
+
+        runAt("08 January 2026", () -> {
+            Long loanId = aLoanId.get();
+
+            LoanPointInTimeData pointInTimeData = getPointInTimeData(loanId, "08 January 2026");
+
+            assertThat(pointInTimeData.getFee().getFeeChargesCharged())
+                    .as("Point-in-time feeChargesCharged should only include fees for installments due by the requested date")
+                    .isEqualByComparingTo(BigDecimal.valueOf(300.0));
+
+            assertThat(pointInTimeData.getFee().getFeeChargesPaid())
+                    .as("Point-in-time feeChargesPaid should reflect paid installment fees up to the requested date")
+                    .isEqualByComparingTo(BigDecimal.valueOf(300.0));
+
+            assertThat(pointInTimeData.getFee().getFeeChargesOutstanding())
+                    .as("Point-in-time feeChargesOutstanding should be 0 since all due fees are paid")
+                    .isEqualByComparingTo(BigDecimal.ZERO);
+
+            verifyOutstanding(pointInTimeData, outstanding(3000.0, 0.0, 0.0, 0.0, 3000.0));
+        });
+    }
+
+    private Long createInstallmentFeeCharge(double amount) {
+        Integer chargeId = ChargesHelper.createCharges(requestSpec, responseSpec,
+                ChargesHelper.getLoanInstallmentJSON(ChargesHelper.CHARGE_CALCULATION_TYPE_FLAT, String.valueOf(amount), false));
+        assertNotNull(chargeId);
+        return chargeId.longValue();
     }
 }
