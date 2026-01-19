@@ -2068,6 +2068,9 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
             final BigDecimal futurePenalty = futureInstallments.stream().map(LoanRepaymentScheduleInstallment::getPenaltyCharges)
                     .filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
 
+            final BigDecimal futureInterest = futureInstallments.stream().map(LoanRepaymentScheduleInstallment::getInterestCharged)
+                    .filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
+
             currentInstallment.updatePrincipal(MathUtil.nullToZero(currentInstallment.getPrincipal()).add(futurePrincipal));
 
             if (currentInstallment.isObligationsMet()) {
@@ -2119,6 +2122,12 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
                     .forEach(LoanRepaymentScheduleInstallment::resetDerivedComponents);
 
             loanSchedule.updateLoanSchedule(loan, installmentsUpToTransactionDate);
+
+            final boolean hasReAgedInstallments = currentInstallment.isReAged()
+                    || futureInstallments.stream().anyMatch(LoanRepaymentScheduleInstallment::isReAged);
+            if (hasReAgedInstallments) {
+                currentInstallment.updateInterestCharged(MathUtil.nullToZero(currentInstallment.getInterestCharged()).add(futureInterest));
+            }
 
             if (transactionCtx instanceof ProgressiveTransactionCtx progressiveTransactionCtx && loan.isInterestRecalculationEnabled()) {
                 updateRepaymentPeriodsAfterAccelerateMaturityDate(progressiveTransactionCtx, transactionDate, transactionsToBeReprocessed);
@@ -3381,18 +3390,18 @@ public class AdvancedPaymentScheduleTransactionProcessor extends AbstractLoanRep
         final List<RepaymentPeriod> periodsToRemove = repaymentPeriods.stream()
                 .filter(rp -> DateUtils.isAfterInclusive(rp.getFromDate(), transactionDate)).toList();
 
+        final BigDecimal totalPrincipal = periodsToRemove.stream().map(rp -> rp.getDuePrincipal().getAmount()).reduce(BigDecimal.ZERO,
+                BigDecimal::add);
+
+        final Money totalInterest = emiCalculator.calculateInterestForAccelerateMaturity(transactionCtx.getModel(), lastPeriod,
+                periodsToRemove, transactionDate);
+
         lastPeriod.setDueDate(transactionDate);
         lastPeriod.getInterestPeriods().removeIf(interestPeriod -> !interestPeriod.getFromDate().isBefore(transactionDate));
 
         transactionCtx.getModel().repaymentPeriods().removeAll(periodsToRemove);
 
-        final BigDecimal totalPrincipal = periodsToRemove.stream().map(rp -> rp.getDuePrincipal().getAmount()).reduce(BigDecimal.ZERO,
-                BigDecimal::add);
-
-        final BigDecimal newInterest = emiCalculator.getPeriodInterestTillDate(transactionCtx.getModel(), lastPeriod.getFromDate(),
-                lastPeriod.getDueDate(), transactionDate, false).getAmount();
-
-        lastPeriod.setEmi(lastPeriod.getDuePrincipal().add(totalPrincipal).add(newInterest));
+        lastPeriod.setEmi(lastPeriod.getDuePrincipal().add(totalPrincipal).add(totalInterest));
 
         emiCalculator.calculateRateFactorForRepaymentPeriod(lastPeriod, transactionCtx.getModel());
         transactionCtx.getModel().disableEMIRecalculation();
