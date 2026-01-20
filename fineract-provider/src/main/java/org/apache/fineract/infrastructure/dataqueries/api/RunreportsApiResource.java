@@ -18,6 +18,8 @@
  */
 package org.apache.fineract.infrastructure.dataqueries.api;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
@@ -63,6 +65,7 @@ public class RunreportsApiResource {
     private final PlatformSecurityContext context;
     private final ReadReportingService readExtraDataAndReportingService;
     private final ReportingProcessServiceProvider reportingProcessServiceProvider;
+    private final MeterRegistry meterRegistry;
 
     @GET
     @Path("/availableExports/{reportName}")
@@ -134,23 +137,43 @@ public class RunreportsApiResource {
     }
 
     private Response processReportRequest(final String reportName, final UriInfo uriInfo, final boolean isSelfServiceUserReport) {
+        Timer.Sample sample = Timer.start(meterRegistry);
         MultivaluedMap<String, String> queryParams = new MultivaluedStringMap();
         queryParams.putAll(uriInfo.getQueryParameters());
 
         final boolean parameterTypeValue = ApiParameterHelper.parameterType(queryParams);
 
-        checkUserPermissionForReport(reportName, parameterTypeValue);
-
-        // Pass through isSelfServiceUserReport so that ReportingProcessService implementations can use it
-        queryParams.putSingle(IS_SELF_SERVICE_USER_REPORT_PARAMETER, Boolean.toString(isSelfServiceUserReport));
-
-        String reportType = readExtraDataAndReportingService.getReportType(reportName, isSelfServiceUserReport, parameterTypeValue);
-        ReportingProcessService reportingProcessService = reportingProcessServiceProvider.findReportingProcessService(reportType);
-        if (reportingProcessService == null) {
-            throw new PlatformServiceUnavailableException("err.msg.report.service.implementation.missing",
-                    ReportingProcessServiceProvider.SERVICE_MISSING + reportType, reportType);
+        String outputType = queryParams.getFirst("output-type");
+        if (outputType == null) {
+            outputType = "HTML";
         }
-        return reportingProcessService.processRequest(reportName, queryParams);
+
+        try {
+            checkUserPermissionForReport(reportName, parameterTypeValue);
+
+            queryParams.putSingle(IS_SELF_SERVICE_USER_REPORT_PARAMETER, Boolean.toString(isSelfServiceUserReport));
+
+            String reportType = readExtraDataAndReportingService.getReportType(reportName, isSelfServiceUserReport, parameterTypeValue);
+            ReportingProcessService reportingProcessService = reportingProcessServiceProvider.findReportingProcessService(reportType);
+            if (reportingProcessService == null) {
+                throw new PlatformServiceUnavailableException("err.msg.report.service.implementation.missing",
+                        ReportingProcessServiceProvider.SERVICE_MISSING + reportType, reportType);
+            }
+
+            Response response = reportingProcessService.processRequest(reportName, queryParams);
+
+            // 2. Stop Timer (Success)
+            sample.stop(Timer.builder("fineract.report.execution").tag("name", reportName).tag("type", reportType).tag("format", outputType)
+                    .tag("status", "success").register(meterRegistry));
+
+            return response;
+
+        } catch (Exception e) {
+            // 3. Stop Timer (Failure)
+            sample.stop(Timer.builder("fineract.report.execution").tag("name", reportName).tag("format", outputType).tag("status", "failed")
+                    .tag("exception", e.getClass().getSimpleName()).register(meterRegistry));
+            throw e;
+        }
     }
 
     private void checkUserPermissionForReport(final String reportName, final boolean parameterType) {
