@@ -20,11 +20,14 @@ package org.apache.fineract.portfolio.loanaccount.service;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.FlushModeType;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import org.apache.fineract.infrastructure.businessdate.domain.BusinessDateType;
 import org.apache.fineract.infrastructure.core.data.ApiParameterError;
@@ -32,9 +35,14 @@ import org.apache.fineract.infrastructure.core.data.DataValidatorBuilder;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
+import org.apache.fineract.organisation.monetary.domain.Money;
 import org.apache.fineract.portfolio.loanaccount.data.LoanPointInTimeData;
 import org.apache.fineract.portfolio.loanaccount.data.ScheduleGeneratorDTO;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanCharge;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanInstallmentCharge;
+import org.apache.fineract.portfolio.loanaccount.domain.LoanRepaymentScheduleInstallment;
 import org.apache.fineract.portfolio.loanaccount.domain.arrears.LoanArrearsData;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -97,7 +105,61 @@ public class LoanPointInTimeServiceImpl implements LoanPointInTimeService {
     }
 
     private void removeAfterDateCharges(Loan loan, LocalDate date) {
-        loan.removeCharges(c -> DateUtils.isAfter(c.getEffectiveDueDate(), date));
+        var chargeIterator = loan.getCharges().iterator();
+        while (chargeIterator.hasNext()) {
+            LoanCharge charge = chargeIterator.next();
+            if (charge.isInstalmentFee()) {
+                charge.installmentCharges().removeIf(
+                        ic -> ic.getRepaymentInstallment() != null && DateUtils.isAfter(ic.getRepaymentInstallment().getDueDate(), date));
+                if (charge.installmentCharges().isEmpty()) {
+                    chargeIterator.remove();
+                }
+            } else if (DateUtils.isAfter(charge.getEffectiveDueDate(), date)) {
+                chargeIterator.remove();
+            }
+        }
+        syncInstallmentFeeDataFromCharges(loan);
+    }
+
+    private void syncInstallmentFeeDataFromCharges(Loan loan) {
+        MonetaryCurrency currency = loan.getCurrency();
+
+        for (LoanRepaymentScheduleInstallment installment : loan.getRepaymentScheduleInstallments()) {
+            Money feeChargesDue = Money.zero(currency);
+            Money feeChargesWaived = Money.zero(currency);
+            Money feeChargesWrittenOff = Money.zero(currency);
+
+            for (LoanCharge charge : loan.getCharges()) {
+                if (charge.isActive() && charge.isInstalmentFee() && !charge.isPenaltyCharge()) {
+                    Set<Integer> processedInstallments = new HashSet<>();
+                    for (LoanInstallmentCharge instCharge : charge.installmentCharges()) {
+                        if (instCharge.getRepaymentInstallment() != null
+                                && instCharge.getRepaymentInstallment().getInstallmentNumber().equals(installment.getInstallmentNumber())) {
+                            if (!processedInstallments.contains(installment.getInstallmentNumber())) {
+                                processedInstallments.add(installment.getInstallmentNumber());
+                                feeChargesDue = feeChargesDue.plus(instCharge.getAmount());
+                                if (instCharge.getAmountWaived() != null) {
+                                    feeChargesWaived = feeChargesWaived.plus(instCharge.getAmountWaived());
+                                }
+                                if (instCharge.getAmountWrittenOff() != null) {
+                                    feeChargesWrittenOff = feeChargesWrittenOff.plus(instCharge.getAmountWrittenOff());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            installment.updateChargePortion(feeChargesDue, feeChargesWaived, feeChargesWrittenOff,
+                    installment.getPenaltyChargesCharged(currency), installment.getPenaltyChargesWaived(currency),
+                    installment.getPenaltyChargesWrittenOff(currency));
+        }
+
+        loan.getSummary().updateTotalFeeChargesDueAtDisbursement(BigDecimal.ZERO);
+        Money principal = loan.getPrincipal();
+        Money zeroMoney = Money.zero(currency);
+        loan.getSummary().updateSummary(currency, principal, loan.getRepaymentScheduleInstallments(), new HashSet<>(loan.getCharges()),
+                zeroMoney, zeroMoney);
     }
 
     private void removeAfterDateTransactions(Loan loan, LocalDate date) {
