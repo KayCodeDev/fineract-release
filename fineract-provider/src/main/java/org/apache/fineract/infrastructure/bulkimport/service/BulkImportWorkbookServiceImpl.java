@@ -247,7 +247,8 @@ public class BulkImportWorkbookServiceImpl implements BulkImportWorkbookService 
         final ImportTemplateLocationMapper importTemplateLocationMapper = new ImportTemplateLocationMapper();
         final String sql = "select " + importTemplateLocationMapper.schema();
 
-        return this.jdbcTemplate.queryForObject(sql, importTemplateLocationMapper, new Object[] { Integer.parseInt(importDocumentId) }); // NOSONAR
+        // Changed Integer.parseInt to Long.valueOf to support BIGINT and fix Postgres type mismatch
+        return this.jdbcTemplate.queryForObject(sql, importTemplateLocationMapper, new Object[] { Long.valueOf(importDocumentId) }); // NOSONAR
     }
 
     @Override
@@ -255,7 +256,11 @@ public class BulkImportWorkbookServiceImpl implements BulkImportWorkbookService 
         this.securityContext.authenticatedUser();
         final ImportTemplateLocationMapper importTemplateLocationMapper = new ImportTemplateLocationMapper();
         final String sql = "select " + importTemplateLocationMapper.schema();
-        DocumentData documentData = this.jdbcTemplate.queryForObject(sql, importTemplateLocationMapper, new Object[] { importDocumentId }); // NOSONAR
+
+        // Wrapped importDocumentId in Long.valueOf() to prevent Postgres "bigint = character varying" error
+        DocumentData documentData = this.jdbcTemplate.queryForObject(sql, importTemplateLocationMapper,
+                new Object[] { Long.valueOf(importDocumentId) }); // NOSONAR
+
         return buildResponse(documentData);
     }
 
