@@ -19,7 +19,6 @@
 package org.apache.fineract.portfolio.note.service;
 
 import java.util.Map;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.core.api.JsonCommand;
 import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
@@ -43,9 +42,14 @@ import org.apache.fineract.portfolio.note.exception.NoteResourceNotSupportedExce
 import org.apache.fineract.portfolio.note.serialization.NoteCommandFromApiJsonDeserializer;
 import org.apache.fineract.portfolio.savings.domain.SavingsAccount;
 import org.apache.fineract.portfolio.savings.domain.SavingsAccountRepository;
+import org.apache.fineract.portfolio.savings.domain.SavingsAccountTransaction;
+import org.apache.fineract.portfolio.savings.domain.SavingsAccountTransactionRepository;
 import org.apache.fineract.portfolio.savings.exception.SavingsAccountNotFoundException;
+import org.apache.fineract.portfolio.savings.exception.SavingsAccountTransactionNotFoundException;
+import org.apache.fineract.portfolio.shareaccounts.domain.ShareAccount;
+import org.apache.fineract.portfolio.shareaccounts.domain.ShareAccountRepositoryWrapper;
 
-@Slf4j
+
 public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatformService {
 
     private final NoteRepository noteRepository;
@@ -55,11 +59,15 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
     private final LoanTransactionRepository loanTransactionRepository;
     private final NoteCommandFromApiJsonDeserializer fromApiJsonDeserializer;
     private final SavingsAccountRepository savingsAccountRepository;
+    private final SavingsAccountTransactionRepository savingsAccountTransactionRepository;
+    private final ShareAccountRepositoryWrapper shareAccountRepository;
 
     public NoteWritePlatformServiceJpaRepositoryImpl(final NoteRepository noteRepository, final ClientRepositoryWrapper clientRepository,
             final GroupRepository groupRepository, final LoanRepositoryWrapper loanRepository,
             final LoanTransactionRepository loanTransactionRepository, final NoteCommandFromApiJsonDeserializer fromApiJsonDeserializer,
-            final SavingsAccountRepository savingsAccountRepository) {
+            final SavingsAccountRepository savingsAccountRepository,
+            final SavingsAccountTransactionRepository savingsAccountTransactionRepository,
+            final ShareAccountRepositoryWrapper shareAccountRepository) {
         this.noteRepository = noteRepository;
         this.clientRepository = clientRepository;
         this.groupRepository = groupRepository;
@@ -67,6 +75,8 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
         this.loanTransactionRepository = loanTransactionRepository;
         this.fromApiJsonDeserializer = fromApiJsonDeserializer;
         this.savingsAccountRepository = savingsAccountRepository;
+        this.savingsAccountTransactionRepository = savingsAccountTransactionRepository;
+        this.shareAccountRepository = shareAccountRepository;
     }
 
     private CommandProcessingResult createClientNote(final JsonCommand command) {
@@ -174,12 +184,47 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
                 .build();
     }
 
+    private CommandProcessingResult createSavingsTransactionNote(final JsonCommand command) {
+        final Long transactionId = command.subentityId();
+        final SavingsAccountTransaction savingsTransaction = this.savingsAccountTransactionRepository.findById(transactionId)
+                .orElseThrow(() -> new SavingsAccountTransactionNotFoundException(command.getSavingsId(), transactionId));
+
+        final SavingsAccount savingsAccount = savingsTransaction.getSavingsAccount();
+        final String note = command.stringValueOfParameterNamed("note");
+        final Note newNote = Note.savingsTransactionNote(savingsAccount, savingsTransaction, note);
+
+        this.noteRepository.saveAndFlush(newNote);
+
+        return new CommandProcessingResultBuilder() //
+                .withCommandId(command.commandId()) //
+                .withEntityId(newNote.getId()) //
+                .withOfficeId(savingsAccount.getClient().getOffice().getId()) //
+                .withSavingsId(savingsAccount.getId()) //
+                .build();
+    }
+
+    private CommandProcessingResult createShareAccountNote(final JsonCommand command) {
+        final Long shareAccountId = command.entityId();
+        final ShareAccount shareAccount = this.shareAccountRepository.findOneWithNotFoundDetection(shareAccountId);
+
+        final String note = command.stringValueOfParameterNamed("note");
+        final Note newNote = Note.shareNote(shareAccount, note);
+
+        this.noteRepository.saveAndFlush(newNote);
+
+        return new CommandProcessingResultBuilder() //
+                .withCommandId(command.commandId()) //
+                .withEntityId(newNote.getId()) //
+                .withOfficeId(shareAccount.getClient().getOffice().getId()) //
+                .build();
+    }
+
     @Override
     public CommandProcessingResult createNote(final JsonCommand command) {
 
         this.fromApiJsonDeserializer.validateNote(command.json());
 
-        final String resourceUrl = getResourceUrlFromCommand(command); // command.getSupportedEntityType();
+        final String resourceUrl = getResourceUrlFromCommand(command);
         final NoteType type = NoteType.fromApiUrl(resourceUrl);
         switch (type) {
             case CLIENT: {
@@ -196,6 +241,12 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
             }
             case SAVING_ACCOUNT: {
                 return createSavingAccountNote(command);
+            }
+            case SAVINGS_TRANSACTION: {
+                return createSavingsTransactionNote(command);
+            }
+            case SHARE_ACCOUNT: {
+                return createShareAccountNote(command);
             }
             default:
                 throw new NoteResourceNotSupportedException(resourceUrl);
@@ -230,8 +281,13 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
                 resourceUrl = NoteType.LOAN.getApiUrl();
             }
         } else if (command.getSavingsId() != null) {
-            // TODO: SAVING_TRANSACTION type need to be add.
-            resourceUrl = NoteType.SAVING_ACCOUNT.getApiUrl();
+            if (command.subentityId() != null) {
+                resourceUrl = NoteType.SAVINGS_TRANSACTION.getApiUrl();
+            } else {
+                resourceUrl = NoteType.SAVING_ACCOUNT.getApiUrl();
+            }
+        } else if (command.getUrl() != null && command.getUrl().contains("accounts/share")) {
+            resourceUrl = NoteType.SHARE_ACCOUNT.getApiUrl();
         } else {
             resourceUrl = "";
         }
@@ -372,12 +428,59 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
                 .build();
     }
 
+    private CommandProcessingResult updateSavingsTransactionNote(final JsonCommand command) {
+        final Long transactionId = command.subentityId();
+        final Long noteId = command.entityId();
+        final NoteType type = NoteType.SAVINGS_TRANSACTION;
+        final SavingsAccountTransaction savingsTransaction = this.savingsAccountTransactionRepository.findById(transactionId)
+                .orElseThrow(() -> new SavingsAccountTransactionNotFoundException(command.getSavingsId(), transactionId));
+
+        final Note noteForUpdate = this.noteRepository.findBySavingsTransactionAndId(savingsTransaction, noteId);
+        if (noteForUpdate == null) {
+            throw new NoteNotFoundException(noteId, transactionId, type.name().toLowerCase());
+        }
+        final Map<String, Object> changes = noteForUpdate.update(command);
+        if (!changes.isEmpty()) {
+            this.noteRepository.saveAndFlush(noteForUpdate);
+        }
+
+        return new CommandProcessingResultBuilder() //
+                .withCommandId(command.commandId()) //
+                .withEntityId(noteForUpdate.getId()) //
+                .withSavingsId(savingsTransaction.getSavingsAccount().getId()) //
+                .with(changes) //
+                .build();
+    }
+
+    private CommandProcessingResult updateShareAccountNote(final JsonCommand command) {
+        final Long shareAccountId = command.entityId();
+        final Long noteId = command.subentityId();
+        final NoteType type = NoteType.SHARE_ACCOUNT;
+        final ShareAccount shareAccount = this.shareAccountRepository.findOneWithNotFoundDetection(shareAccountId);
+
+        final Note noteForUpdate = this.noteRepository.findByShareAccountAndId(shareAccount, noteId);
+        if (noteForUpdate == null) {
+            throw new NoteNotFoundException(noteId, shareAccountId, type.name().toLowerCase());
+        }
+        final Map<String, Object> changes = noteForUpdate.update(command);
+        if (!changes.isEmpty()) {
+            this.noteRepository.saveAndFlush(noteForUpdate);
+        }
+
+        return new CommandProcessingResultBuilder() //
+                .withCommandId(command.commandId()) //
+                .withEntityId(noteForUpdate.getId()) //
+                .withOfficeId(shareAccount.getClient().getOffice().getId()) //
+                .with(changes) //
+                .build();
+    }
+
     @Override
     public CommandProcessingResult updateNote(final JsonCommand command) {
 
         this.fromApiJsonDeserializer.validateNote(command.json());
 
-        final String resourceUrl = getResourceUrlFromCommand(command); // command.getSupportedEntityType();
+        final String resourceUrl = getResourceUrlFromCommand(command);
         final NoteType type = NoteType.fromApiUrl(resourceUrl);
 
         switch (type) {
@@ -395,6 +498,12 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
             }
             case SAVING_ACCOUNT: {
                 return updateSavingAccountNote(command);
+            }
+            case SAVINGS_TRANSACTION: {
+                return updateSavingsTransactionNote(command);
+            }
+            case SHARE_ACCOUNT: {
+                return updateShareAccountNote(command);
             }
             default:
                 throw new NoteResourceNotSupportedException(resourceUrl);
@@ -455,11 +564,20 @@ public class NoteWritePlatformServiceJpaRepositoryImpl implements NoteWritePlatf
                 noteForUpdate = this.noteRepository.findBySavingsAccountAndId(savingAccount, noteId);
             }
             break;
-            case SHARE_ACCOUNT:
-                log.error("TODO Implement getNoteForDelete for SHARE_ACCOUNT");
+            case SAVINGS_TRANSACTION: {
+                final Long transactionId = command.subentityId();
+                resourceId = transactionId;
+                final Long savingsAccountId = command.getSavingsId();
+                final SavingsAccountTransaction savingsTransaction = this.savingsAccountTransactionRepository.findById(transactionId)
+                        .orElseThrow(() -> new SavingsAccountTransactionNotFoundException(savingsAccountId, transactionId));
+                noteForUpdate = this.noteRepository.findBySavingsTransactionAndId(savingsTransaction, noteId);
+            }
             break;
-            case SAVINGS_TRANSACTION:
-                log.error("TODO Implement getNoteForDelete for SAVINGS_TRANSACTION");
+            case SHARE_ACCOUNT: {
+                resourceId = command.entityId();
+                final ShareAccount shareAccount = this.shareAccountRepository.findOneWithNotFoundDetection(resourceId);
+                noteForUpdate = this.noteRepository.findByShareAccountAndId(shareAccount, noteId);
+            }
             break;
         }
         if (noteForUpdate == null) {
